@@ -1,0 +1,21 @@
+# Build outputs
+*.exe
+*.obj
+*.res
+*.pdb
+*.ilk
+*.exp
+*.lib
+
+# Debug / diagnostic logs
+*.log
+
+# Release packages
+*.zip
+
+# Visual Studio / editors / OS
+.vs/
+*.user
+*.suo
+Thumbs.db
+desktop.ini
