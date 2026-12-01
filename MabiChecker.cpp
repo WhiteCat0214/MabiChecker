@@ -7,7 +7,7 @@
 // 流程摘要
 //   檢查：讀 version.dat -> 抓 patch_live.txt(版本/下載位置) -> 抓 version.txt
 //         -> 逐檔比對大小與 MD5 -> 列出結果與 summary
-//   更新：只重新下載異常檔案到暫存資料夾，驗證 MD5 後才取代原檔
+//   修復：只重新下載異常檔案到暫存資料夾，驗證 MD5 後才取代原檔
 //   下載網址規則(由官方啟動器封包確認)： http://<host>/Mabinogi/live/Mabinogi/<檔案路徑>
 
 #ifndef UNICODE
@@ -19,8 +19,11 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <objbase.h>
 #include <commctrl.h>
 #include <commdlg.h>
+#include <shlobj.h>
+#include <winioctl.h>
 #include <winhttp.h>
 #include <bcrypt.h>
 #include <tlhelp32.h>
@@ -42,6 +45,8 @@
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "comdlg32.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
@@ -58,7 +63,7 @@ static const INTERNET_PORT kDefaultPort = 80;
 static const wchar_t* kTmpDirName     = L"_MabiChecker_tmp";
 static const wchar_t* kLogFileName    = L"MabiChecker_log.txt";   // 儲存報告時的預設檔名
 
-enum { IDC_EDIT = 101, IDC_CHECK, IDC_UPDATE, IDC_CLOSE, IDC_PROGRESS, IDC_STATUS, IDC_COPY, IDC_SAVE };
+enum { IDC_EDIT = 101, IDC_CHECK, IDC_UPDATE, IDC_CLOSE, IDC_PROGRESS, IDC_STATUS, IDC_COPY, IDC_SAVE, IDC_PATH, IDC_BROWSE, IDC_PATHLBL };
 enum { WM_APP_LOG = WM_APP + 1, WM_APP_DONE = WM_APP + 2 };
 enum { TIMER_PROGRESS = 1 };
 
@@ -82,15 +87,16 @@ struct PatchLive {
 };
 
 // ---------------------------------------------------------------- 全域狀態
-static HWND g_hwnd, g_hEdit, g_hCheck, g_hUpdate, g_hClose, g_hProgress, g_hStatus, g_hCopy, g_hSave;
+static HWND g_hwnd, g_hEdit, g_hCheck, g_hUpdate, g_hClose, g_hProgress, g_hStatus, g_hCopy, g_hSave, g_hPath, g_hBrowse, g_hPathLbl;
 static HFONT g_fontUi, g_fontMono;
 static int g_dpi = 96;
 
 static std::wstring g_gameDir;
-static std::atomic<int>  g_busy{0};          // 0 閒置 / 1 檢查中 / 2 更新中
+static std::atomic<int>  g_busy{0};          // 0 閒置 / 1 檢查中 / 2 修復中
 static std::atomic<bool> g_cancel{false};
 static std::atomic<u64>  g_done{0}, g_total{0};
-static std::atomic<u64>  g_qpcRead{0}, g_qpcHash{0}, g_bytesRead{0};   // 效能診斷：讀檔/MD5 運算耗時
+static std::atomic<u64>  g_qpcRead{0}, g_qpcHash{0}, g_bytesRead{0}, g_qpcOpen{0};   // 效能診斷：讀檔/MD5 運算累計耗時(所有執行緒加總)
+static int g_threadsOverride = 0;    // 命令列 /threads:N 指定的 MD5 執行緒數(0 = 自動)
 
 static std::mutex   g_logMtx;
 static std::wstring g_report;                // 完整報告(存檔用)
@@ -251,11 +257,16 @@ static bool InitHash() {
 
 enum Md5Result { MD5_OK, MD5_OPENFAIL, MD5_READFAIL, MD5_CANCEL, MD5_INTERNAL };
 
-static Md5Result Md5File(const std::wstring& path, std::string& hex, DWORD& err, bool countProgress) {
+static Md5Result Md5File(const std::wstring& path, std::string& hex, DWORD& err, bool countProgress, u64* counted = nullptr) {
     err = 0;
+    if (counted) *counted = 0;
+    LARGE_INTEGER o0, o1;
+    QueryPerformanceCounter(&o0);
     HANDLE hf = CreateFileW(Lp(path).c_str(), GENERIC_READ,
                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                             OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    QueryPerformanceCounter(&o1);
+    if (countProgress) g_qpcOpen += (u64)(o1.QuadPart - o0.QuadPart);     // 開檔耗時(防毒即時掃描常卡在這裡)
     if (hf == INVALID_HANDLE_VALUE) { err = GetLastError(); return MD5_OPENFAIL; }
 
     std::vector<UCHAR> obj(g_hashObjLen);
@@ -268,6 +279,7 @@ static Md5Result Md5File(const std::wstring& path, std::string& hex, DWORD& err,
     std::vector<UCHAR> buf(1 << 20);
     Md5Result res = MD5_OK;
     LARGE_INTEGER q0, q1;
+    u64 cnt = 0;
     for (;;) {
         if (g_cancel) { res = MD5_CANCEL; break; }
         DWORD n = 0;
@@ -285,8 +297,10 @@ static Md5Result Md5File(const std::wstring& path, std::string& hex, DWORD& err,
             g_qpcHash += (u64)(q1.QuadPart - q0.QuadPart);
             g_bytesRead += n;
             g_done += n;
+            cnt += n;
         }
     }
+    if (counted) *counted = cnt;
 
     UCHAR dig[16] = {};
     if (res == MD5_OK && BCryptFinishHash(hh, dig, 16, 0) < 0) res = MD5_INTERNAL;
@@ -583,11 +597,100 @@ static bool GameRunningHere(std::wstring& whichExe) {
 }
 
 // ---------------------------------------------------------------- 檢查工作
+// 檢查結果分類(多執行緒檢查時，每個檔案先記錄結果，再依清單順序輸出)
+enum CheckKind { K_OK, K_MISSING, K_SIZE, K_MD5, K_UNREAD, K_SKIP };
+struct CheckRes {
+    bool ready = false;
+    CheckKind kind = K_OK;
+    std::wstring line;
+};
+
+static const wchar_t* BusName(STORAGE_BUS_TYPE t) {
+    switch (t) {
+    case BusTypeScsi:              return L"SCSI";
+    case BusTypeAta:               return L"ATA";
+    case BusTypeUsb:               return L"USB";
+    case BusTypeRAID:              return L"RAID";
+    case BusTypeSas:               return L"SAS";
+    case BusTypeSata:              return L"SATA";
+    case BusTypeSd:                return L"SD";
+    case BusTypeMmc:               return L"MMC";
+    case BusTypeVirtual:           return L"虛擬磁碟";
+    case BusTypeFileBackedVirtual: return L"虛擬磁碟";
+    case BusTypeSpaces:            return L"儲存空間";
+    case BusTypeNvme:              return L"NVMe";
+    default:                       return nullptr;
+    }
+}
+
+// 依磁碟類型決定 MD5 執行緒數：傳統硬碟/USB 外接裝置用 1 個(避免多檔同時讀造成磁頭來回移動)，SSD 與網路磁碟用多個
+static int ChooseThreads(std::wstring& desc) {
+    unsigned hw = std::thread::hardware_concurrency();
+    if (hw == 0) hw = 4;
+    if (g_threadsOverride > 0) {
+        desc = L"命令列指定";
+        return std::min(g_threadsOverride, 64);
+    }
+
+    // 網路磁碟
+    bool remote = false;
+    if (g_gameDir.size() >= 2 && g_gameDir[0] == L'\\' && g_gameDir[1] == L'\\') {
+        remote = true;
+    } else if (g_gameDir.size() >= 2 && g_gameDir[1] == L':') {
+        wchar_t root[4] = { g_gameDir[0], L':', L'\\', 0 };
+        if (GetDriveTypeW(root) == DRIVE_REMOTE) remote = true;
+    }
+    if (remote) {
+        desc = L"網路磁碟";
+        return (int)std::max(2u, std::min(hw, 4u));
+    }
+
+    bool known = false, hdd = false, busKnown = false;
+    STORAGE_BUS_TYPE bus = BusTypeUnknown;
+    if (g_gameDir.size() >= 2 && g_gameDir[1] == L':') {
+        wchar_t vol[] = L"\\\\.\\X:";
+        vol[4] = g_gameDir[0];
+        HANDLE h = CreateFileW(vol, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            STORAGE_PROPERTY_QUERY q = {};
+            q.PropertyId = StorageDeviceSeekPenaltyProperty;
+            q.QueryType = PropertyStandardQuery;
+            DEVICE_SEEK_PENALTY_DESCRIPTOR d = {};
+            DWORD ret = 0;
+            if (DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q), &d, sizeof(d), &ret, nullptr) &&
+                ret >= sizeof(d)) {
+                known = true;
+                hdd = d.IncursSeekPenalty ? true : false;
+            }
+            STORAGE_PROPERTY_QUERY q2 = {};
+            q2.PropertyId = StorageAdapterProperty;
+            q2.QueryType = PropertyStandardQuery;
+            STORAGE_ADAPTER_DESCRIPTOR ad = {};
+            DWORD ret2 = 0;
+            if (DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q2, sizeof(q2), &ad, sizeof(ad), &ret2, nullptr) &&
+                ret2 >= sizeof(ad)) {
+                busKnown = true;
+                bus = (STORAGE_BUS_TYPE)ad.BusType;      // 欄位型別是 BYTE，需明確轉換
+            }
+            CloseHandle(h);
+        }
+    }
+    const wchar_t* bn = busKnown ? BusName(bus) : nullptr;
+    const std::wstring busStr = bn ? (std::wstring(L"，") + bn) : std::wstring();
+
+    if (busKnown && bus == BusTypeUsb) { desc = L"USB 外接裝置"; return 1; }
+    if (known && hdd) { desc = L"傳統硬碟" + busStr; return 1; }
+    // 系統回報沒有尋道延遲 = 視為 SSD
+    if (known) { desc = L"SSD" + busStr; return (int)std::max(2u, std::min(hw, 8u)); }
+    desc = L"磁碟類型未知" + busStr;
+    return (int)std::max(2u, std::min(hw, 4u));
+}
+
 static void RunCheck() {
     g_bad.clear();
     g_checkComplete = false;
     g_checkedVer = -1;
-    g_qpcRead = 0; g_qpcHash = 0; g_bytesRead = 0;
+    g_qpcRead = 0; g_qpcHash = 0; g_bytesRead = 0; g_qpcOpen = 0;
     const u64 t0 = GetTickCount64();
 
     Log(L"=== 檔案完整性檢查 ===");
@@ -663,69 +766,110 @@ static void RunCheck() {
 
     int cOk = 0, cMissing = 0, cSize = 0, cMd5 = 0, cUnread = 0, cSkip = 0;
     std::vector<std::wstring> unreadable;
-    bool cancelled = false;
 
-    for (const Entry& e : entries) {
-        if (g_cancel) { cancelled = true; break; }
-        const u64 base = g_done.load();
+    std::wstring diskDesc;
+    const int nThreads = ChooseThreads(diskDesc);
+    Log(Fmt(L"磁碟類型：%ls；MD5 最多使用 %d 個執行緒", diskDesc.c_str(), nThreads));
+    Log(L"");
 
+    // 結果依清單順序輸出：多執行緒完成順序不同，這裡按順序「放行」已完成的項目
+    std::vector<CheckRes> res(entries.size());
+    size_t nextEmit = 0;
+    std::mutex emitMtx;
+
+    auto resolve = [&](size_t i, CheckKind kind, std::wstring line) {
+        std::lock_guard<std::mutex> lk(emitMtx);
+        res[i].ready = true;
+        res[i].kind = kind;
+        res[i].line = std::move(line);
+        while (nextEmit < res.size() && res[nextEmit].ready) {
+            CheckRes& r = res[nextEmit];
+            const Entry& en = entries[nextEmit];
+            Log(r.line);
+            switch (r.kind) {
+            case K_OK:      ++cOk; break;
+            case K_MISSING: ++cMissing; g_bad.push_back(en); break;
+            case K_SIZE:    ++cSize;    g_bad.push_back(en); break;
+            case K_MD5:     ++cMd5;     g_bad.push_back(en); break;
+            case K_UNREAD:  ++cUnread;  unreadable.push_back(en.rel); break;
+            case K_SKIP:    ++cSkip; break;
+            }
+            r.line.clear();
+            ++nextEmit;
+        }
+    };
+
+    // 第一階段(單執行緒、很快)：略過/缺少/大小不符直接判定，其餘排入 MD5 工作清單
+    std::vector<size_t> jobs;
+    for (size_t i = 0; i < entries.size() && !g_cancel; ++i) {
+        const Entry& e = entries[i];
         if (e.placeholder) {
-            Log(Fmt(L"[略過]     %ls（佔位項目）", e.rel.c_str()));
-            ++cSkip;
+            resolve(i, K_SKIP, Fmt(L"[略過]     %ls（佔位項目）", e.rel.c_str()));
             continue;
         }
         if (!SafeRel(e.rel)) {
-            Log(Fmt(L"[略過]     %ls（清單中的路徑不合法）", e.rel.c_str()));
-            ++cSkip;
-            g_done = base + e.size;
+            resolve(i, K_SKIP, Fmt(L"[略過]     %ls（清單中的路徑不合法）", e.rel.c_str()));
+            g_done += e.size;
             continue;
         }
-
         const std::wstring full = g_gameDir + L"\\" + Backslash(e.rel);
         WIN32_FILE_ATTRIBUTE_DATA fad;
         if (!GetFileAttributesExW(Lp(full).c_str(), GetFileExInfoStandard, &fad)) {
-            Log(Fmt(L"[缺少]     %ls", e.rel.c_str()));
-            ++cMissing;
-            g_bad.push_back(e);
-            g_done = base + e.size;
+            resolve(i, K_MISSING, Fmt(L"[缺少]     %ls", e.rel.c_str()));
+            g_done += e.size;
             continue;
         }
         if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            Log(Fmt(L"[無法讀取] %ls（該路徑是資料夾）", e.rel.c_str()));
-            ++cUnread;
-            unreadable.push_back(e.rel);
-            g_done = base + e.size;
+            resolve(i, K_UNREAD, Fmt(L"[無法讀取] %ls（該路徑是資料夾）", e.rel.c_str()));
+            g_done += e.size;
             continue;
         }
         const u64 sz = ((u64)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
         if (sz != e.size) {
-            Log(Fmt(L"[大小不符] %ls（本機 %llu / 預期 %llu）", e.rel.c_str(), sz, e.size));
-            ++cSize;
-            g_bad.push_back(e);
-            g_done = base + e.size;
+            resolve(i, K_SIZE, Fmt(L"[大小不符] %ls（本機 %llu / 預期 %llu）", e.rel.c_str(), sz, e.size));
+            g_done += e.size;
             continue;
         }
-
-        std::string hex;
-        DWORD ec = 0;
-        Md5Result mr = Md5File(full, hex, ec, true);
-        if (mr == MD5_CANCEL) { cancelled = true; break; }
-        if (mr == MD5_OK) {
-            if (hex == e.md5) {
-                Log(Fmt(L"[OK]       %ls", e.rel.c_str()));
-                ++cOk;
-            } else {
-                Log(Fmt(L"[MD5不符]  %ls", e.rel.c_str()));
-                ++cMd5;
-                g_bad.push_back(e);
-            }
-        } else {
-            Log(Fmt(L"[無法讀取] %ls（錯誤碼 %lu）", e.rel.c_str(), ec));
-            ++cUnread;
-            unreadable.push_back(e.rel);
-        }
-        g_done = base + e.size;
+        jobs.push_back(i);
     }
+
+    // 第二階段：多執行緒計算 MD5
+    std::atomic<size_t> nextJob{0};
+    auto worker = [&]() {
+        DisablePowerThrottling();
+        for (;;) {
+            if (g_cancel) break;
+            const size_t k = nextJob.fetch_add(1);
+            if (k >= jobs.size()) break;
+            const size_t i = jobs[k];
+            const Entry& e = entries[i];
+            const std::wstring full = g_gameDir + L"\\" + Backslash(e.rel);
+            std::string hex;
+            DWORD ec = 0;
+            u64 counted = 0;
+            Md5Result mr = MD5_INTERNAL;
+            try { mr = Md5File(full, hex, ec, true, &counted); } catch (...) { mr = MD5_INTERNAL; }
+            if (mr == MD5_CANCEL) break;
+            if (counted < e.size) g_done += e.size - counted;     // 讀取失敗時補齊進度
+            if (mr == MD5_OK) {
+                if (hex == e.md5) resolve(i, K_OK, Fmt(L"[OK]       %ls", e.rel.c_str()));
+                else resolve(i, K_MD5, Fmt(L"[MD5不符]  %ls", e.rel.c_str()));
+            } else {
+                resolve(i, K_UNREAD, Fmt(L"[無法讀取] %ls（錯誤碼 %lu）", e.rel.c_str(), ec));
+            }
+        }
+    };
+
+    const int useThreads = std::max(1, std::min(nThreads, (int)jobs.size()));
+    {
+        std::vector<std::thread> pool;
+        for (int t = 1; t < useThreads; ++t) {
+            try { pool.emplace_back(worker); } catch (...) { break; }
+        }
+        worker();                         // 目前這個執行緒也一起工作
+        for (auto& th : pool) th.join();
+    }
+    const bool cancelled = g_cancel.load();
 
     // 5. Summary
     const u64 sec = (GetTickCount64() - t0) / 1000;
@@ -742,8 +886,9 @@ static void RunCheck() {
         const double hs = (double)g_qpcHash.load() / (double)fq.QuadPart;
         const double mb = (double)g_bytesRead.load() / 1048576.0;
         if (mb > 0 && rs > 0 && hs > 0) {
-            Log(Fmt(L"效能：讀檔 %.1f 秒（%.0f MB/s）／MD5 運算 %.1f 秒（%.0f MB/s）／共處理 %.0f MB",
-                    rs, mb / rs, hs, mb / hs, mb));
+            Log(Fmt(L"效能：%d 個執行緒（%ls）／累計讀檔 %.1f 秒（單緒平均 %.0f MB/s）／累計 MD5 運算 %.1f 秒（單緒平均 %.0f MB/s）／共處理 %.0f MB",
+                    useThreads, diskDesc.c_str(), rs, mb / rs, hs, mb / hs, mb));
+            Log(Fmt(L"　　　累計開檔 %.1f 秒", (double)g_qpcOpen.load() / (double)fq.QuadPart));
         }
     }
 
@@ -770,21 +915,21 @@ static void RunCheck() {
     } else {
         g_checkComplete = true;
         g_checkedVer = localVer;
-        if (!g_bad.empty()) Log(L"可按「更新」重新下載異常檔案。");
+        if (!g_bad.empty()) Log(L"可按「修復」重新下載異常檔案。");
     }
 }
 
-// ---------------------------------------------------------------- 更新工作
+// ---------------------------------------------------------------- 修復工作
 static void RunUpdate() {
     const u64 t0 = GetTickCount64();
     std::vector<Entry> todo = g_bad;
 
-    Log(L"=== 更新（修復異常檔案）===");
+    Log(L"=== 修復異常檔案 ===");
     Log(Fmt(L"待修復：%d 個檔案", (int)todo.size()));
 
     std::wstring which;
     if (GameRunningHere(which)) {
-        Log(Fmt(L"[停止] 偵測到 %ls 正在執行。請先關閉遊戲與官方啟動器後再更新。", which.c_str()));
+        Log(Fmt(L"[停止] 偵測到 %ls 正在執行。請先關閉遊戲與官方啟動器後再修復。", which.c_str()));
         return;
     }
 
@@ -902,7 +1047,7 @@ static void RunUpdate() {
     const u64 sec = (GetTickCount64() - t0) / 1000;
     Log(L"");
     Log(L"==================== 統計報告 ====================");
-    if (cancelled) Log(L"*** 更新已被中止 ***");
+    if (cancelled) Log(L"*** 修復已被中止 ***");
     Log(Fmt(L"成功：%d　失敗/未處理：%d　耗時：%ls", cOk, (int)failed.size(), FmtDuration(sec).c_str()));
     if (!failed.empty() && !cancelled) {
         Log(L"失敗的檔案：");
@@ -910,7 +1055,7 @@ static void RunUpdate() {
     }
     Log(L"");
     if (failed.empty()) Log(L"全部修復完成。建議再按一次「檢查」確認。");
-    else Log(L"仍有檔案未修復，可再按「更新」重試（已下載的暫存內容會續用）。");
+    else Log(L"仍有檔案未修復，可再按「修復」重試（已下載的暫存內容會續用）。");
     g_bad = failed;
 }
 
@@ -918,6 +1063,63 @@ static void RunUpdate() {
 static void AppendText(const std::wstring& s) {
     SendMessageW(g_hEdit, EM_SETSEL, (WPARAM)-1, (LPARAM)-1);
     SendMessageW(g_hEdit, EM_REPLACESEL, FALSE, (LPARAM)s.c_str());
+}
+
+// 從畫面上的路徑欄位讀出遊戲目錄(去除空白與引號、轉成完整路徑、確認目錄存在)，結果存入 g_gameDir
+static bool ReadGameDirFromUi(std::wstring& err) {
+    wchar_t buf[4096] = {};
+    GetWindowTextW(g_hPath, buf, 4096);
+    std::wstring p = buf;
+    auto isTrim = [](wchar_t c) { return c == L' ' || c == L'\t' || c == L'"'; };
+    while (!p.empty() && isTrim(p.front())) p.erase(p.begin());
+    while (!p.empty() && isTrim(p.back())) p.pop_back();
+    if (p.empty()) { err = L"請先選擇遊戲目錄。"; return false; }
+
+    wchar_t full[4096];
+    DWORD n = GetFullPathNameW(p.c_str(), 4096, full, nullptr);
+    if (n == 0 || n >= 4096) { err = L"目錄路徑無效。"; return false; }
+    std::wstring f = full;
+    DWORD a = GetFileAttributesW(f.c_str());
+    if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) {
+        err = Fmt(L"找不到目錄：%ls", f.c_str());
+        return false;
+    }
+    while (f.size() > 2 && f.back() == L'\\') f.pop_back();    // 去掉結尾的反斜線(含磁碟根目錄 "D:\")
+    g_gameDir = f;
+    return true;
+}
+
+static int CALLBACK BrowseCb(HWND h, UINT m, LPARAM, LPARAM data) {
+    if (m == BFFM_INITIALIZED && data) SendMessageW(h, BFFM_SETSELECTIONW, TRUE, data);
+    return 0;
+}
+
+static bool BrowseFolder(std::wstring& out) {
+    wchar_t cur[4096] = {};
+    GetWindowTextW(g_hPath, cur, 4096);
+    BROWSEINFOW bi = {};
+    bi.hwndOwner = g_hwnd;
+    bi.lpszTitle = L"請選擇瑪奇遊戲目錄（內有 Client.exe 與 version.dat）";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX;
+    bi.lpfn = BrowseCb;
+    bi.lParam = (LPARAM)cur;
+    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) return false;
+    wchar_t path[MAX_PATH] = {};
+    bool ok = SHGetPathFromIDListW(pidl, path) ? true : false;
+    CoTaskMemFree(pidl);
+    if (ok) out = path;
+    return ok;
+}
+
+// 在文字框顯示目前選擇的目錄與本機版本
+static void ShowDirInfo() {
+    std::wstring err;
+    if (!ReadGameDirFromUi(err)) { AppendText(L"[警告] " + err + L"\r\n"); return; }
+    AppendText(Fmt(L"目前目錄：%ls\r\n", g_gameDir.c_str()));
+    int v = ReadLocalVersion();
+    if (v < 0) AppendText(L"[警告] 找不到 version.dat，這裡看起來不是遊戲目錄。\r\n");
+    else AppendText(Fmt(L"本機版本：%d\r\n", v));
 }
 
 static void Layout() {
@@ -938,13 +1140,21 @@ static void Layout() {
     const int sx = m + 2 * (bw + m);
     MoveWindow(g_hStatus, sx, yBtn, std::max(S(50), x - m - sx), bh, TRUE);
     MoveWindow(g_hProgress, m, yProg, W - 2 * m, ph, TRUE);
-    MoveWindow(g_hEdit, m, m, W - 2 * m, std::max(S(50), yProg - 2 * m), TRUE);
+    // 最上方：遊戲目錄列
+    const int rowH = S(26), lblW = S(80), browseW = S(80);
+    MoveWindow(g_hPathLbl, m, m, lblW, rowH, TRUE);
+    MoveWindow(g_hBrowse, W - m - browseW, m, browseW, rowH, TRUE);
+    MoveWindow(g_hPath, m + lblW, m, std::max(S(50), W - 2 * m - lblW - browseW - m), rowH, TRUE);
+    const int yEdit = m + rowH + m;
+    MoveWindow(g_hEdit, m, yEdit, W - 2 * m, std::max(S(50), yProg - m - yEdit), TRUE);
 }
 
 static void SetIdleUi() {
     SetWindowTextW(g_hCheck, L"檢查");
-    SetWindowTextW(g_hUpdate, L"更新");
+    SetWindowTextW(g_hUpdate, L"修復");
     EnableWindow(g_hCheck, TRUE);
+    EnableWindow(g_hPath, TRUE);
+    EnableWindow(g_hBrowse, TRUE);
     EnableWindow(g_hUpdate, (!g_bad.empty() && g_checkComplete) ? TRUE : FALSE);
     bool hasReport;
     {
@@ -956,6 +1166,11 @@ static void SetIdleUi() {
 }
 
 static void StartJob(int mode) {
+    std::wstring perr;
+    if (!ReadGameDirFromUi(perr)) {
+        MessageBoxW(g_hwnd, perr.c_str(), L"遊戲目錄", MB_ICONWARNING);
+        return;
+    }
     g_busy = mode;
     g_cancel = false;
     g_done = 0;
@@ -969,6 +1184,8 @@ static void StartJob(int mode) {
     SetWindowTextW(g_hStatus, L"");
     EnableWindow(g_hCopy, FALSE);
     EnableWindow(g_hSave, FALSE);
+    EnableWindow(g_hPath, FALSE);
+    EnableWindow(g_hBrowse, FALSE);
     if (mode == 1) {
         SetWindowTextW(g_hCheck, L"停止");
         EnableWindow(g_hCheck, TRUE);
@@ -1091,6 +1308,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_hEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL |
                                   ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_AUTOHSCROLL,
                                   0, 0, 10, 10, hwnd, (HMENU)IDC_EDIT, nullptr, nullptr);
+        g_hPathLbl = CreateWindowExW(0, L"STATIC", L"遊戲目錄：", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE,
+                                     0, 0, 10, 10, hwnd, (HMENU)IDC_PATHLBL, nullptr, nullptr);
+        g_hPath = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                  0, 0, 10, 10, hwnd, (HMENU)IDC_PATH, nullptr, nullptr);
+        g_hBrowse = CreateWindowExW(0, L"BUTTON", L"瀏覽...", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                    0, 0, 10, 10, hwnd, (HMENU)IDC_BROWSE, nullptr, nullptr);
         g_hProgress = CreateWindowExW(0, PROGRESS_CLASSW, L"", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, hwnd,
                                       (HMENU)IDC_PROGRESS, nullptr, nullptr);
         g_hStatus = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS,
@@ -1101,28 +1324,26 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                   0, 0, 10, 10, hwnd, (HMENU)IDC_SAVE, nullptr, nullptr);
         g_hCheck = CreateWindowExW(0, L"BUTTON", L"檢查", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
                                    0, 0, 10, 10, hwnd, (HMENU)IDC_CHECK, nullptr, nullptr);
-        g_hUpdate = CreateWindowExW(0, L"BUTTON", L"更新", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_DISABLED | BS_PUSHBUTTON,
+        g_hUpdate = CreateWindowExW(0, L"BUTTON", L"修復", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_DISABLED | BS_PUSHBUTTON,
                                     0, 0, 10, 10, hwnd, (HMENU)IDC_UPDATE, nullptr, nullptr);
         g_hClose = CreateWindowExW(0, L"BUTTON", L"關閉", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
                                    0, 0, 10, 10, hwnd, (HMENU)IDC_CLOSE, nullptr, nullptr);
-        for (HWND c : { g_hProgress, g_hStatus, g_hCopy, g_hSave, g_hCheck, g_hUpdate, g_hClose })
+        for (HWND c : { g_hPathLbl, g_hPath, g_hBrowse, g_hProgress, g_hStatus, g_hCopy, g_hSave, g_hCheck, g_hUpdate, g_hClose })
             SendMessageW(c, WM_SETFONT, (WPARAM)g_fontUi, TRUE);
         SendMessageW(g_hEdit, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
         SendMessageW(g_hEdit, EM_SETLIMITTEXT, 0, 0);                 // 取消預設字數上限
         SendMessageW(g_hProgress, PBM_SETRANGE32, 0, 1000);
 
-        // 遊戲目錄 = 本程式所在目錄
+        // 預設遊戲目錄 = 本程式所在目錄，可用「瀏覽...」或直接輸入改成其他目錄
         wchar_t path[MAX_PATH * 2];
         GetModuleFileNameW(nullptr, path, MAX_PATH * 2);
-        g_gameDir = path;
-        g_gameDir = g_gameDir.substr(0, g_gameDir.find_last_of(L'\\'));
+        std::wstring exeDir = path;
+        exeDir = exeDir.substr(0, exeDir.find_last_of(L'\\'));
+        SetWindowTextW(g_hPath, exeDir.c_str());
 
         if (!InitHash()) MessageBoxW(hwnd, L"無法初始化 MD5 (Windows CNG)。", L"錯誤", MB_ICONERROR);
 
-        AppendText(Fmt(L"目前目錄：%ls\r\n", g_gameDir.c_str()));
-        int v = ReadLocalVersion();
-        if (v < 0) AppendText(L"[警告] 找不到 version.dat，這裡看起來不是遊戲目錄。\r\n");
-        else AppendText(Fmt(L"本機版本：%d\r\n", v));
+        ShowDirInfo();
         AppendText(L"按「檢查」開始比對檔案。\r\n");
 
         SetTimer(hwnd, TIMER_PROGRESS, 250, nullptr);
@@ -1135,7 +1356,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_GETMINMAXINFO: {
         auto* mm = (MINMAXINFO*)lp;
         mm->ptMinTrackSize.x = S(740);
-        mm->ptMinTrackSize.y = S(360);
+        mm->ptMinTrackSize.y = S(400);
         return 0;
     }
     case WM_CTLCOLORSTATIC:
@@ -1146,8 +1367,26 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         break;
     case WM_COMMAND:
+        if (LOWORD(wp) == IDC_PATH && HIWORD(wp) == EN_CHANGE) {
+            // 目錄改變後，先前的檢查結果就不適用了
+            if (g_hUpdate && !g_busy) {
+                g_bad.clear();
+                g_checkComplete = false;
+                EnableWindow(g_hUpdate, FALSE);
+            }
+            return 0;
+        }
         if (HIWORD(wp) != BN_CLICKED) break;
         switch (LOWORD(wp)) {
+        case IDC_BROWSE:
+            if (!g_busy) {
+                std::wstring p;
+                if (BrowseFolder(p)) {
+                    SetWindowTextW(g_hPath, p.c_str());
+                    ShowDirInfo();
+                }
+            }
+            break;
         case IDC_CHECK:
             if (g_busy == 1) { g_cancel = true; EnableWindow(g_hCheck, FALSE); }
             else if (g_busy == 0) StartJob(1);
@@ -1159,7 +1398,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 for (auto& e : g_bad) need += e.size;
                 std::wstring q = Fmt(L"將重新下載並覆蓋 %d 個異常檔案（約 %ls）。\r\n請確認遊戲與官方啟動器都已關閉。\r\n\r\n是否繼續？",
                                      (int)g_bad.size(), FmtBytes(need).c_str());
-                if (MessageBoxW(hwnd, q.c_str(), L"確認更新", MB_YESNO | MB_ICONQUESTION) == IDYES) StartJob(2);
+                if (MessageBoxW(hwnd, q.c_str(), L"確認修復", MB_YESNO | MB_ICONQUESTION) == IDYES) StartJob(2);
             }
             break;
         case IDC_COPY:
@@ -1187,7 +1426,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_total.load() > 0) {
             SendMessageW(g_hProgress, PBM_SETPOS, (int)(std::min(g_done.load(), g_total.load()) * 1000 / g_total.load()), 0);
         }
-        std::wstring s = (mode == 1) ? L"檢查結束" : L"更新結束";
+        std::wstring s = (mode == 1) ? L"檢查結束" : L"修復結束";
         if (g_checkComplete && !g_bad.empty()) s += Fmt(L"：有 %d 個異常檔案", (int)g_bad.size());
         SetWindowTextW(g_hStatus, s.c_str());
         return 0;
@@ -1229,7 +1468,13 @@ static void DisablePowerThrottling() {
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     DisablePowerThrottling();
+    {
+        const wchar_t* cmd = GetCommandLineW();
+        const wchar_t* p = cmd ? wcsstr(cmd, L"/threads:") : nullptr;
+        if (p) g_threadsOverride = _wtoi(p + 9);      // 例：MabiChecker.exe /threads:4
+    }
     SetProcessDPIAware();
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);      // 資料夾選擇視窗需要
     INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_PROGRESS_CLASS };
     InitCommonControlsEx(&icc);
 
@@ -1263,5 +1508,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
             DispatchMessageW(&m);
         }
     }
+    CoUninitialize();
     return (int)m.wParam;
 }
