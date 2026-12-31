@@ -64,6 +64,7 @@ static const wchar_t* kTmpDirName     = L"_MabiChecker_tmp";
 static const wchar_t* kLogFileName    = L"MabiChecker_log.txt";   // 儲存報告時的預設檔名
 
 enum { IDC_EDIT = 101, IDC_CHECK, IDC_UPDATE, IDC_CLOSE, IDC_PROGRESS, IDC_STATUS, IDC_COPY, IDC_SAVE, IDC_PATH, IDC_BROWSE, IDC_PATHLBL };
+#define IDI_APP 1        // 程式圖示的資源編號(見 MabiChecker.rc)
 enum { WM_APP_LOG = WM_APP + 1, WM_APP_DONE = WM_APP + 2 };
 enum { TIMER_PROGRESS = 1 };
 
@@ -567,6 +568,54 @@ static void ParseVersionTxt(const std::string& data, std::vector<Entry>& out, in
 }
 
 // ---------------------------------------------------------------- 遊戲是否執行中
+// 透過 ntdll 取得行程的執行檔路徑(不需要開啟行程控制代碼，防外掛保護的行程也查得到)
+static bool ImagePathViaNt(DWORD pid, std::wstring& out) {
+    typedef LONG(NTAPI * PFN_NtQuerySystemInformation)(ULONG, PVOID, ULONG, PULONG);
+    static PFN_NtQuerySystemInformation fn =
+        (PFN_NtQuerySystemInformation)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");
+    if (!fn) return false;
+
+    struct NtUnicodeString { USHORT Length; USHORT MaximumLength; PWSTR Buffer; };
+    struct ProcImageInfo { HANDLE ProcessId; NtUnicodeString ImageName; };
+
+    std::vector<wchar_t> buf(2048);
+    ProcImageInfo info = {};
+    info.ProcessId = (HANDLE)(ULONG_PTR)pid;
+    info.ImageName.Length = 0;
+    info.ImageName.MaximumLength = (USHORT)(buf.size() * sizeof(wchar_t));
+    info.ImageName.Buffer = buf.data();
+    ULONG ret = 0;
+    LONG st = fn(88 /* SystemProcessIdInformation */, &info, (ULONG)sizeof(info), &ret);
+    if (st < 0 || !info.ImageName.Buffer || info.ImageName.Length == 0) return false;
+
+    // 取得的是 NT 路徑(\Device\HarddiskVolumeN\...)，轉成 C:\... 形式
+    std::wstring nt(info.ImageName.Buffer, info.ImageName.Length / sizeof(wchar_t));
+    for (wchar_t d = L'A'; d <= L'Z'; ++d) {
+        wchar_t drive[3] = { d, L':', 0 };
+        wchar_t dev[1024];
+        if (!QueryDosDeviceW(drive, dev, 1024)) continue;
+        size_t n = wcslen(dev);
+        if (n && nt.size() > n && _wcsnicmp(nt.c_str(), dev, n) == 0 && nt[n] == L'\\') {
+            out = std::wstring(drive) + nt.substr(n);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool GetProcessImagePath(DWORD pid, std::wstring& out) {
+    HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (hp) {
+        wchar_t buf[2048];
+        DWORD n = 2048;
+        bool ok = QueryFullProcessImageNameW(hp, 0, buf, &n) ? true : false;
+        CloseHandle(hp);
+        if (ok) { out.assign(buf, n); return true; }
+    }
+    return ImagePathViaNt(pid, out);     // 開不了行程時的備用方法
+}
+
+// 遊戲或啟動器是否正在 g_gameDir 執行
 static bool GameRunningHere(std::wstring& whichExe) {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return false;
@@ -577,19 +626,39 @@ static bool GameRunningHere(std::wstring& whichExe) {
         do {
             if (_wcsicmp(pe.szExeFile, L"Client.exe") && _wcsicmp(pe.szExeFile, L"clientd.exe") &&
                 _wcsicmp(pe.szExeFile, L"Mabinogi.exe")) continue;
-            HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
-            if (!hp) continue;
-            wchar_t buf[2048];
-            DWORD n = 2048;
-            if (QueryFullProcessImageNameW(hp, 0, buf, &n)) {
-                std::wstring full(buf, n);
-                size_t bs = full.find_last_of(L'\\');
-                if (bs != std::wstring::npos && _wcsicmp(full.substr(0, bs).c_str(), g_gameDir.c_str()) == 0) {
-                    found = true;
-                    whichExe = pe.szExeFile;
-                }
+            std::wstring full;
+            if (!GetProcessImagePath(pe.th32ProcessID, full)) continue;
+            size_t bs = full.find_last_of(L'\\');
+            if (bs != std::wstring::npos && _wcsicmp(full.substr(0, bs).c_str(), g_gameDir.c_str()) == 0) {
+                found = true;
+                whichExe = pe.szExeFile;
             }
-            CloseHandle(hp);
+        } while (!found && Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+}
+
+// 程式啟動時：找出正在執行的 Client.exe 或 Mabinogi.exe，取出它所在的目錄當作預設遊戲目錄
+// (目錄內必須有 version.dat，避免誤抓到同名的其他軟體)
+static bool FindRunningGameDir(std::wstring& dir, std::wstring& exeName) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W pe;
+    pe.dwSize = sizeof(pe);
+    bool found = false;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, L"Client.exe") && _wcsicmp(pe.szExeFile, L"Mabinogi.exe")) continue;
+            std::wstring full;
+            if (!GetProcessImagePath(pe.th32ProcessID, full)) continue;
+            size_t bs = full.find_last_of(L'\\');
+            if (bs == std::wstring::npos) continue;
+            std::wstring parent = full.substr(0, bs);
+            if (GetFileAttributesW((parent + L"\\version.dat").c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+            dir = parent;
+            exeName = pe.szExeFile;
+            found = true;
         } while (!found && Process32NextW(snap, &pe));
     }
     CloseHandle(snap);
@@ -1334,15 +1403,25 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessageW(g_hEdit, EM_SETLIMITTEXT, 0, 0);                 // 取消預設字數上限
         SendMessageW(g_hProgress, PBM_SETRANGE32, 0, 1000);
 
-        // 預設遊戲目錄 = 本程式所在目錄，可用「瀏覽...」或直接輸入改成其他目錄
+        // 預設遊戲目錄(可用「瀏覽...」或直接輸入改成其他目錄)：
+        //   1. 本執行檔所在目錄有 version.dat → 就是遊戲目錄，直接使用
+        //   2. 否則找正在執行的 Client.exe / Mabinogi.exe，取它所在的目錄
+        //   3. 都找不到 → 仍使用本執行檔所在目錄
         wchar_t path[MAX_PATH * 2];
         GetModuleFileNameW(nullptr, path, MAX_PATH * 2);
         std::wstring exeDir = path;
         exeDir = exeDir.substr(0, exeDir.find_last_of(L'\\'));
-        SetWindowTextW(g_hPath, exeDir.c_str());
+        std::wstring initDir = exeDir, runExe;
+        bool fromRunning = false;
+        if (GetFileAttributesW((exeDir + L"\\version.dat").c_str()) == INVALID_FILE_ATTRIBUTES) {
+            std::wstring runDir;
+            if (FindRunningGameDir(runDir, runExe)) { initDir = runDir; fromRunning = true; }
+        }
+        SetWindowTextW(g_hPath, initDir.c_str());
 
         if (!InitHash()) MessageBoxW(hwnd, L"無法初始化 MD5 (Windows CNG)。", L"錯誤", MB_ICONERROR);
 
+        if (fromRunning) AppendText(Fmt(L"偵測到 %ls 正在執行，已將它所在的目錄設為預設目錄。\r\n", runExe.c_str()));
         ShowDirInfo();
         AppendText(L"按「檢查」開始比對檔案。\r\n");
 
@@ -1485,7 +1564,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
     wc.lpszClassName = L"MabiCheckerWnd";
-    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_APP));
+    if (!wc.hIcon) wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);     // 沒有嵌入資源時的備用圖示
+    wc.hIconSm = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON,
+                                   GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
     RegisterClassExW(&wc);
 
     HDC dc = GetDC(nullptr);

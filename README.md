@@ -30,7 +30,7 @@
 | --- | --- |
 | 檢查 | 開始比對檔案。進行中會變成「停止」。 |
 | 修復 | 一開始是灰色；檢查完有異常檔案才能按。進行中會變成「停止」。 |
-| 瀏覽... | 選擇遊戲目錄（也可直接在上方欄位輸入路徑）。預設是 exe 所在目錄。 |
+| 瀏覽... | 選擇遊戲目錄（也可直接在上方欄位輸入路徑）。預設值的決定順序見下方「使用方式」。 |
 | 關閉 | 結束程式。作業進行中會先詢問確認。 |
 | 複製報告 | 把文字框裡的完整報告複製到剪貼簿（作業結束後才能按）。 |
 | 儲存報告 | 另存成文字檔（作業結束後才能按），不會自動存檔。 |
@@ -39,7 +39,12 @@
 
 ## 使用方式
 
-1. 執行 `MabiChecker.exe`。預設使用 exe 所在目錄；若 exe 不在遊戲目錄內，請按「瀏覽...」選擇遊戲目錄（內有 `Client.exe`、`version.dat`）。
+1. 執行 `MabiChecker.exe`。遊戲目錄的預設值依序決定：
+   1. exe 所在目錄有 `version.dat`（直接放在遊戲目錄內）→ 使用該目錄；
+   2. 否則找正在執行的 `Client.exe` 或 `Mabinogi.exe`，使用它所在的目錄；
+   3. 都沒有 → 使用 exe 所在目錄。
+
+   若預設目錄不對，請按「瀏覽...」選擇遊戲目錄（內有 `Client.exe`、`version.dat`）。
 2. 若要修復，請先確認遊戲與官方啟動器都已關閉（只做檢查時不需要）。
 3. 執行 `MabiChecker.exe`，按「**檢查**」。
 4. 檢查完若有異常檔案，按「**修復**」。
@@ -97,15 +102,18 @@
 
 ## 自行編譯
 
-需要 Visual Studio 2022（或 Build Tools for Visual Studio 2022，勾選「使用 C++ 的桌面開發」）。
+需要 Visual Studio 2022 或更新版本（或對應的 Build Tools，勾選「使用 C++ 的桌面開發」）。
 
-開啟「**x64 Native Tools Command Prompt for VS 2022**」，切換到原始碼資料夾後執行：
+直接執行專案內的 `build.bat` 即可：它會自動尋找 Visual Studio 並載入 x64 編譯環境，不需要另外開「Native Tools Command Prompt」。成功後會產生 `MabiChecker.exe`。
+
+若要手動編譯，請在「**x64 Native Tools Command Prompt for VS**」切換到原始碼資料夾後執行：
 
 ```bat
-cl /nologo /EHsc /O2 /MT /W3 /utf-8 /DUNICODE /D_UNICODE MabiChecker.cpp /link /SUBSYSTEM:WINDOWS /OUT:MabiChecker.exe
+rc /nologo MabiChecker.rc
+cl /nologo /EHsc /O2 /MT /W3 /utf-8 /DUNICODE /D_UNICODE MabiChecker.cpp MabiChecker.res /link /SUBSYSTEM:WINDOWS /OUT:MabiChecker.exe
 ```
 
-或直接執行專案內的 `build.bat`。
+第一行用 `rc` 把 `MabiChecker.ico` 編進資源檔（`MabiChecker.rc` 與 `.ico` 需放在同一個資料夾），作為程式圖示。
 
 - 純 Win32 API 實作，單一原始檔 `MabiChecker.cpp`。
 - 使用 `/MT` 靜態連結 CRT，產出的 exe 可直接複製到其他電腦使用。
